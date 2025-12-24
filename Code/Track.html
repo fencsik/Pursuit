@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Dot Tracking Task</title>
+  <style>
+    html, body { height: 100%; margin: 0; background: #111; color: #eee; font-family: system-ui, Arial; }
+    #topbar {
+      position: fixed; left: 0; right: 0; top: 0;
+      padding: 10px 12px; background: rgba(0,0,0,0.6);
+      display: flex; gap: 10px; align-items: center; z-index: 10;
+      backdrop-filter: blur(6px);
+    }
+    #topbar button { padding: 8px 10px; font-size: 14px; cursor: pointer; }
+    #topbar input { width: 70px; }
+    #status { margin-left: auto; opacity: 0.9; font-variant-numeric: tabular-nums; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    .hint { opacity: 0.85; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div id="topbar">
+    <button id="startBtn">Start</button>
+    <button id="stopBtn" disabled>Stop</button>
+    <button id="dlBtn" disabled>Download CSV</button>
+
+    <span class="hint">Duration (s):</span>
+    <input id="dur" type="number" min="5" step="5" value="30" />
+
+    <span class="hint">Dot radius:</span>
+    <input id="dotR" type="number" min="3" step="1" value="10" />
+
+    <span class="hint">Target window (px):</span>
+    <input id="hitR" type="number" min="5" step="1" value="18" />
+
+    <span class="hint">Speed (px/s):</span>
+    <input id="spd" type="number" min="10" step="10" value="220" />
+
+    <span id="status">Idle</span>
+  </div>
+
+  <canvas id="c"></canvas>
+
+<script>
+(() => {
+  // ====== Config defaults ======
+  const SAMPLE_HZ = 60; // logging frequency
+  const CROSSHAIR_SIZE = 10;
+
+  // ====== Elements ======
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+  const startBtn = document.getElementById("startBtn");
+  const stopBtn  = document.getElementById("stopBtn");
+  const dlBtn    = document.getElementById("dlBtn");
+  const statusEl = document.getElementById("status");
+
+  const durEl = document.getElementById("dur");
+  const dotREl = document.getElementById("dotR");
+  const hitREl = document.getElementById("hitR");
+  const spdEl = document.getElementById("spd");
+
+  // ====== State ======
+  let running = false;
+  let tStart = 0;
+  let tLastFrame = 0;
+
+  // Dot state
+  let dot = { x: 0, y: 0, vx: 0, vy: 0 };
+
+  // Cursor state (mouse/trackpad)
+  let cursor = { x: 0, y: 0, inside: false };
+
+  // Data rows:
+  // t_ms, dot_x, dot_y, cur_x, cur_y, err_px, hit (0/1)
+  const rows = [];
+
+  // logging timer
+  let logTimer = null;
+
+  function resize() {
+    // match device pixels for crispness
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width  = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function randn() {
+    // Box-Muller
+    let u = 0, v = 0;
+    while (u === 0) u = Math.random();
+    while (v === 0) v = Math.random();
+    return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+  }
+
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+  function initDot() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    dot.x = w * 0.5;
+    dot.y = h * 0.5;
+
+    // initial velocity direction
+    const a = Math.random() * Math.PI * 2;
+    dot.vx = Math.cos(a);
+    dot.vy = Math.sin(a);
+  }
+
+  function start() {
+    rows.length = 0;
+
+    resize();
+    initDot();
+
+    running = true;
+    dlBtn.disabled = true;
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+
+    tStart = performance.now();
+    tLastFrame = tStart;
+
+    // logging at fixed rate
+    const intervalMs = Math.round(1000 / SAMPLE_HZ);
+    logTimer = setInterval(logSample, intervalMs);
+
+    requestAnimationFrame(loop);
+    statusEl.textContent = "Running… move the mouse to track the dot";
+  }
+
+  function stop(reason = "Stopped") {
+    if (!running) return;
+    running = false;
+
+    clearInterval(logTimer);
+    logTimer = null;
+
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    dlBtn.disabled = rows.length === 0;
+
+    statusEl.textContent = `${reason} | samples: ${rows.length}`;
+    drawFrame(); // final render
+  }
+
+  function logSample() {
+    if (!running) return;
+
+    const t = performance.now() - tStart;
+    const hitR = Number(hitREl.value);
+    const dx = cursor.x - dot.x;
+    const dy = cursor.y - dot.y;
+    const err = Math.hypot(dx, dy);
+    const hit = (err <= hitR) ? 1 : 0;
+
+    rows.push([
+      Math.round(t),
+      dot.x.toFixed(2), dot.y.toFixed(2),
+      cursor.x.toFixed(2), cursor.y.toFixed(2),
+      err.toFixed(2),
+      hit
+    ]);
+
+    // auto-stop at duration
+    const durS = Number(durEl.value);
+    if (t >= durS * 1000) stop("Finished");
+  }
+
+  function updateDot(dtSec) {
+    // Random-walk-ish motion via noisy acceleration on direction.
+    // We maintain a unit direction vector (vx,vy) and add noise, then normalize.
+    const speed = Number(spdEl.value); // px/s
+    const noise = 1.6; // adjust: higher = more jittery path
+
+    dot.vx += randn() * noise * dtSec;
+    dot.vy += randn() * noise * dtSec;
+    const norm = Math.hypot(dot.vx, dot.vy) || 1;
+    dot.vx /= norm;
+    dot.vy /= norm;
+
+    dot.x += dot.vx * speed * dtSec;
+    dot.y += dot.vy * speed * dtSec;
+
+    // bounce off edges with a small margin
+    const r = Number(dotREl.value);
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+
+    if (dot.x < r) { dot.x = r; dot.vx *= -1; }
+    if (dot.x > w - r) { dot.x = w - r; dot.vx *= -1; }
+    if (dot.y < r) { dot.y = r; dot.vy *= -1; }
+    if (dot.y > h - r) { dot.y = h - r; dot.vy *= -1; }
+  }
+
+  function drawCrosshair(x, y) {
+    ctx.beginPath();
+    ctx.moveTo(x - CROSSHAIR_SIZE, y);
+    ctx.lineTo(x + CROSSHAIR_SIZE, y);
+    ctx.moveTo(x, y - CROSSHAIR_SIZE);
+    ctx.lineTo(x, y + CROSSHAIR_SIZE);
+    ctx.stroke();
+  }
+
+  function drawFrame() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+
+    // background
+    ctx.clearRect(0, 0, w, h);
+
+    // dot
+    const dotR = Number(dotREl.value);
+    ctx.beginPath();
+    ctx.arc(dot.x, dot.y, dotR, 0, Math.PI * 2);
+    ctx.fillStyle = "#fff";
+    ctx.fill();
+
+    // target window ring (optional visual aid)
+    const hitR = Number(hitREl.value);
+    ctx.beginPath();
+    ctx.arc(dot.x, dot.y, hitR, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(255,255,255,0.25)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // cursor crosshair
+    ctx.strokeStyle = cursor.inside ? "rgba(0,255,150,0.85)" : "rgba(255,255,255,0.85)";
+    ctx.lineWidth = 2;
+    drawCrosshair(cursor.x, cursor.y);
+
+    // live metrics
+    const dx = cursor.x - dot.x;
+    const dy = cursor.y - dot.y;
+    const err = Math.hypot(dx, dy);
+    const t = running ? (performance.now() - tStart) : 0;
+
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.font = "14px system-ui, Arial";
+    ctx.fillText(`t: ${(t/1000).toFixed(2)}s`, 12, 60);
+    ctx.fillText(`error: ${err.toFixed(1)} px`, 12, 80);
+    ctx.fillText(`hit: ${err <= Number(hitREl.value) ? "yes" : "no"}`, 12, 100);
+  }
+
+  function loop(tNow) {
+    if (!running) return;
+
+    const dtSec = Math.max(0, (tNow - tLastFrame) / 1000);
+    tLastFrame = tNow;
+
+    updateDot(dtSec);
+    drawFrame();
+
+    requestAnimationFrame(loop);
+  }
+
+  function toCSV() {
+    const header = ["t_ms","dot_x","dot_y","cur_x","cur_y","err_px","hit"];
+    const all = [header, ...rows];
+    return all.map(r => r.map(x => {
+      const s = String(x ?? "");
+      return /[",\n]/.test(s) ? `"${s.replaceAll('"','""')}"` : s;
+    }).join(",")).join("\n");
+  }
+
+  function downloadCSV() {
+    if (!rows.length) return;
+    const blob = new Blob([toCSV()], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `dot_tracking_${new Date().toISOString().slice(0,19).replaceAll(":","-")}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  // ====== Input handling ======
+  canvas.addEventListener("mousemove", (e) => {
+    // using viewport coordinates (CSS pixels)
+    cursor.x = e.clientX;
+    cursor.y = e.clientY;
+    cursor.inside = true;
+  });
+  canvas.addEventListener("mouseenter", () => cursor.inside = true);
+  canvas.addEventListener("mouseleave", () => cursor.inside = false);
+
+  // ====== Controls ======
+  startBtn.addEventListener("click", start);
+  stopBtn.addEventListener("click", () => stop("Stopped"));
+  dlBtn.addEventListener("click", downloadCSV);
+
+  window.addEventListener("resize", () => { resize(); drawFrame(); });
+  resize(); initDot(); drawFrame();
+})();
+</script>
+</body>
+</html>
